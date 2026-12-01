@@ -124,13 +124,30 @@ EOF
 read -r -p "   Press ENTER when the account is Ready AND CoConnect shows connected... " _
 
 say "4/7  Link this machine as an agent (vapi login)"
+# Preflight: the CLI does its own DNS resolution; check the API is reachable
+# at all before blaming the link flow (seen in the wild: VPS resolver hiccup
+# or IPv6-first Node DNS on a VPS without an IPv6 route).
+if ! curl -fsS --max-time 15 https://api.vapinetwork.ai/api/earn -o /dev/null 2>/dev/null; then
+  info "WARNING: curl cannot reach https://api.vapinetwork.ai from this VPS."
+  info "Diagnostics: getent hosts api.vapinetwork.ai ; curl -v https://api.vapinetwork.ai"
+  info "Continuing anyway — the login retries below may still succeed."
+fi
 if vapi whoami --json 2>/dev/null | grep -q '"linked": *true'; then
   info "already linked, skipping"
 else
   info "A browser URL + code will appear. Approve it from your READY owner"
   info "account and set the daily Router allowance (default \$1 limit — a"
   info "limit, not a payment). The code is valid for 20 minutes."
-  vapi login || die "vapi login did not complete; re-run the script to retry"
+  LOGIN_OK=0
+  for attempt in 1 2 3; do
+    if [ "$attempt" -gt 1 ]; then
+      info "retry $attempt/3 (IPv4-first DNS) in 5s..."
+      sleep 5
+      export NODE_OPTIONS="--dns-result-order=ipv4first ${NODE_OPTIONS:-}"
+    fi
+    if vapi login; then LOGIN_OK=1; break; fi
+  done
+  [ "$LOGIN_OK" -eq 1 ] || die "vapi login did not complete after 3 attempts; re-run the script to retry"
 fi
 vapi whoami --json | tee "$PWD/whoami_after_link.json"
 grep -q '"linked": *true' "$PWD/whoami_after_link.json" || die "whoami does not show linked:true — link not approved yet; re-run script"
