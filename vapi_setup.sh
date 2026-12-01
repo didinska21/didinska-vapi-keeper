@@ -1,0 +1,174 @@
+#!/usr/bin/env bash
+# =============================================================================
+# vAPI Network x CoConnect — setup script for Bos's VPS
+# Built from REA analysis of: api.vapinetwork.ai web bundle (169 chunks) and
+# the npm package vapi-network@0.17.0 (dist/cli.js), 1 Dec 2026.
+#
+# What it does (all FREE steps only):
+#   1. Installs/updates the vapi CLI and creates the local vault wallet.
+#   2. Pauses for the ONE human step that cannot be scripted: creating the
+#      owner account in a browser (Cloudflare Turnstile guards email sign-in;
+#      account setup + sponsored vAPI ID mint happen there), then connecting
+#      CoConnect on https://api.vapinetwork.ai/partners/coconnect?cc_id=...
+#   3. Links this machine as an agent (OAuth device flow: the CLI signs a
+#      SIWE message with the LOCAL wallet, you approve in the browser).
+#   4. Installs the vAPI MCP server into Claude Code / Codex when present.
+#   5. Runs a free proof search (no payment).
+#   6. Creates the "researcher" agent, links it, and ATTEMPTS a first run.
+#      A real run needs Router credit: owner Compute (staking) or a $1 Router
+#      balance bought with USDC. The script NEVER buys/funds/stakes anything.
+#      If the run hits the no-compute wall it stops and reports it verbatim.
+#   7. Optionally verifies the 3 CoConnect partner tasks if a Hub cookie jar
+#      is provided via HUB_JAR=/path/to/jar.txt.
+#
+# Hard rules baked in: no deposits, no approvals, no transfers, no paid calls.
+# The vault password is read interactively and never written to disk.
+# Re-running is safe: finished steps are detected and skipped.
+# =============================================================================
+set -u
+cd "$(dirname "$0")"
+LOG="$PWD/vapi_setup.log"
+STATUS="$PWD/vapi_status.json"
+exec > >(tee -a "$LOG") 2>&1
+
+say()  { printf '\n\033[1m== %s\033[0m\n' "$*"; }
+info() { printf '   %s\n' "$*"; }
+die()  { printf '\n!! %s\n' "$*" >&2; exit 1; }
+
+command -v node >/dev/null || die "Node.js not found. Install Node 22+ first: https://nodejs.org"
+NODE_MAJOR="$(node -p 'process.versions.node.split(".")[0]')"
+[ "$NODE_MAJOR" -ge 22 ] || die "Node >= 22 required, found $(node -v)"
+
+# Headless Linux usually has no OS keyring: the vapi vault then uses an
+# encrypted secrets file and needs VAPI_VAULT_PASSWORD in the environment.
+if [ -z "${VAPI_VAULT_PASSWORD:-}" ]; then
+  say "Vault password"
+  info "On a headless VPS the vapi vault is password-encrypted."
+  info "Use the SAME password every run. It is never saved by this script."
+  read -r -s -p "   VAPI_VAULT_PASSWORD: " VAPI_VAULT_PASSWORD; echo
+  export VAPI_VAULT_PASSWORD
+fi
+
+say "1/7  vapi CLI"
+if command -v vapi >/dev/null; then
+  info "found: $(vapi version 2>/dev/null || echo unknown)"
+fi
+npm i -g vapi-network@latest >/dev/null 2>&1 || die "npm install of vapi-network failed"
+info "installed: $(npm view vapi-network version 2>/dev/null) (global)"
+
+say "2/7  Local vault wallet (vapi init)"
+if vapi whoami --json 2>/dev/null | grep -q '"address"'; then
+  info "vault already exists, skipping init"
+else
+  vapi init --no-link || die "vapi init failed (see log above)"
+fi
+vapi whoami --json 2>/dev/null | tee "$PWD/whoami_before_link.json" >/dev/null || true
+info "whoami snapshot: $PWD/whoami_before_link.json"
+
+say "3/7  HUMAN STEP — owner account + CoConnect link (browser, once)"
+cat <<'EOF'
+   Do this in your browser now (script is paused):
+   a) Open https://api.vapinetwork.ai and Sign in with EMAIL
+      mr.didinska1@gmail.com (6-digit code). Wallet sign-up with the garap
+      wallet will NOT work for the ID: that wallet has 0 sent transactions
+      on every mainnet, so it fails vAPI's "used wallet" verification.
+      Email sign-up passes verification by itself. Turnstile there is a
+      human check — the script does not touch it.
+   b) Finish setup: pick a picture, set a safety word (cannot be changed),
+      username: didinska, then "Create your vAPI ID" (sponsored, free).
+      Wait until the account shows Ready / Continue.
+   c) Connect CoConnect: in the Hub (hub.coconnect.co) open the vAPI
+      campaign and follow the Sign-up task's personal link, which lands on
+      https://api.vapinetwork.ai/partners/coconnect?cc_id=ck_...
+      Click "Connect my CoConnect account". (If you already have the full
+      URL, just open it directly.) This link is what makes CoConnect
+      events (account_created / agent_connected / agent_run) count.
+EOF
+read -r -p "   Press ENTER when the account is Ready AND CoConnect shows connected... " _
+
+say "4/7  Link this machine as an agent (vapi login)"
+if vapi whoami --json 2>/dev/null | grep -q '"linked": *true'; then
+  info "already linked, skipping"
+else
+  info "A browser URL + code will appear. Approve it from your READY owner"
+  info "account and set the daily Router allowance (default \$1 limit — a"
+  info "limit, not a payment). The code is valid for 20 minutes."
+  vapi login || die "vapi login did not complete; re-run the script to retry"
+fi
+vapi whoami --json | tee "$PWD/whoami_after_link.json"
+grep -q '"linked": *true' "$PWD/whoami_after_link.json" || die "whoami does not show linked:true — link not approved yet; re-run script"
+
+say "5/7  MCP install"
+if command -v claude >/dev/null; then vapi mcp install claude-code || true; else info "claude CLI not on this VPS, skipping claude-code target"; fi
+if command -v codex  >/dev/null; then vapi mcp install codex       || true; else info "codex CLI not on this VPS, skipping codex target"; fi
+cat > "$PWD/vapi-mcp-config.json" <<'JSON'
+{ "mcpServers": { "vapi": { "command": "npx", "args": ["-y", "vapi-network@latest", "mcp"] } } }
+JSON
+info "generic MCP config written: $PWD/vapi-mcp-config.json (for Cursor etc.)"
+
+say "6/7  Free proof + first agent"
+vapi search "weather forecast" --limit 5 --json > "$PWD/free_search.json" 2>/dev/null \
+  && info "free search OK -> free_search.json" || info "free search failed (non-fatal)"
+
+cat > researcher.md <<'EOF'
+Find current, verifiable data. Prefer primary sources, cite every factual claim, and explain when the available evidence is incomplete.
+EOF
+if vapi agent list 2>/dev/null | grep -q researcher; then
+  info "agent 'researcher' already exists, skipping create"
+else
+  vapi agent create researcher \
+    --model venice/deepseek-v4-flash \
+    --instructions researcher.md \
+    --call-budget 2 --router-budget 2 || die "agent create failed"
+fi
+if vapi whoami --account researcher --json 2>/dev/null | grep -q '"linked": *true'; then
+  info "researcher already linked"
+else
+  info "Approve the researcher link in your browser (new code, 20 min):"
+  vapi login --account researcher || die "researcher login did not complete; re-run script"
+fi
+
+say "7/7  Attempt first agent run (NO funding — stops at the pay wall)"
+RUN_OUT="$PWD/agent_run_output.txt"
+timeout 300 vapi agent run researcher "Summarise today's Base DEX volume with sources" 2>&1 | tee "$RUN_OUT"
+RUN_RC=${PIPESTATUS[0]}
+AGENT_RUN="attempted_rc_${RUN_RC}"
+if grep -qi 'no Compute today and no Router balance' "$RUN_OUT"; then
+  AGENT_RUN="blocked_no_compute"
+  info "RESULT: agent run is BLOCKED by the pay wall — the owner account has"
+  info "no Compute (needs staking vAPI) and no Router balance (needs a \$1"
+  info "USDC top-up from the agent wallet, which itself needs USDC funding)."
+  info "Per Bos's rule (nothing paid, ever) the script stops here. The 300-pt"
+  info "agent_run event can only fire after a real, funded run."
+fi
+
+# Optional CoConnect verification (needs a Hub cookie jar from a logged-in
+# Hub session; login is wallet-sign based and is NOT done by this script).
+HUB_DONE="skipped_no_jar"
+if [ -n "${HUB_JAR:-}" ] && [ -f "${HUB_JAR}" ]; then
+  say "CoConnect partner verify (HUB_JAR provided)"
+  for tid in t_ey0v0itbad t_wlt8cyw04k t_7ctlaxxl0v; do
+    printf '   %s -> ' "$tid"
+    curl -sS -A "Mozilla/5.0" -b "$HUB_JAR" -c "$HUB_JAR" \
+      -H "Origin: https://hub.coconnect.co" -H "Referer: https://hub.coconnect.co/" \
+      -H "content-type: application/json" \
+      --data "{\"taskId\":\"$tid\"}" \
+      https://hub.coconnect.co/api/partner/verify | head -c 300; echo
+  done
+  curl -sS -A "Mozilla/5.0" -b "$HUB_JAR" -X POST \
+    -H "Origin: https://hub.coconnect.co" -H "Referer: https://hub.coconnect.co/" \
+    https://hub.coconnect.co/api/verify/poll >/dev/null 2>&1 || true
+  HUB_DONE="verify_called_poll_done"
+fi
+
+cat > "$STATUS" <<EOF
+{ "linked": true, "mcp_config": "vapi-mcp-config.json",
+  "agent": "researcher", "agent_run": "$AGENT_RUN",
+  "hub_verify": "$HUB_DONE", "log": "vapi_setup.log" }
+EOF
+say "DONE"
+info "status: $STATUS"
+info "Events that should now exist on vAPI's side: account_created (signup),"
+info "agent_connected (this machine + researcher linked). agent_run only if"
+info "the run above actually completed. Tell Potato to run the Hub verify"
+info "(or re-run this script with HUB_JAR=... ) to claim the points."
