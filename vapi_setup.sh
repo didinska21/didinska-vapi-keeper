@@ -73,11 +73,15 @@ fi
 
 # Headless Linux usually has no OS keyring: the vapi vault then uses an
 # encrypted secrets file and needs VAPI_VAULT_PASSWORD in the environment.
-if [ -z "${VAPI_VAULT_PASSWORD:-}" ]; then
+if [ "${#VAPI_VAULT_PASSWORD}" -lt 12 ]; then
   say "Vault password"
   info "On a headless VPS the vapi vault is password-encrypted."
   info "Use the SAME password every run. It is never saved by this script."
-  read -r -s -p "   VAPI_VAULT_PASSWORD: " VAPI_VAULT_PASSWORD; echo
+  info "The vapi CLI requires at least 12 characters."
+  while [ "${#VAPI_VAULT_PASSWORD}" -lt 12 ]; do
+    read -r -s -p "   VAPI_VAULT_PASSWORD (min 12 chars): " VAPI_VAULT_PASSWORD; echo
+    [ "${#VAPI_VAULT_PASSWORD}" -ge 12 ] || info "!! too short — minimum 12 characters, try again"
+  done
   export VAPI_VAULT_PASSWORD
 fi
 
