@@ -31,6 +31,29 @@ LOG="$PWD/vapi_setup.log"
 STATUS="$PWD/vapi_status.json"
 exec > >(tee -a "$LOG") 2>&1
 
+# Route Node's DNS through public resolvers (see dns-fix.cjs). The vapi CLI
+# aborts an in-flight agent link on any transient DNS failure; the VPS's
+# local resolver has proven flaky for api.vapinetwork.ai.
+if [ -f "$PWD/dns-fix.cjs" ]; then
+  export NODE_OPTIONS="--require $PWD/dns-fix.cjs ${NODE_OPTIONS:-}"
+fi
+
+wait_for_dns() {
+  # Wait until api.vapinetwork.ai resolves 3 times in a row (max ~90s),
+  # so the login polling window does not start during a resolver hiccup.
+  local ok=0 tries=0
+  while [ "$ok" -lt 3 ] && [ "$tries" -lt 30 ]; do
+    if node -e "require('dns').lookup('api.vapinetwork.ai',e=>process.exit(e?1:0))" 2>/dev/null; then
+      ok=$((ok+1))
+    else
+      ok=0
+    fi
+    tries=$((tries+1))
+    [ "$ok" -lt 3 ] && sleep 3
+  done
+  [ "$ok" -ge 3 ]
+}
+
 say()  { printf '\n\033[1m== %s\033[0m\n' "$*"; }
 info() { printf '   %s\n' "$*"; }
 die()  { printf '\n!! %s\n' "$*" >&2; exit 1; }
@@ -141,10 +164,11 @@ else
   LOGIN_OK=0
   for attempt in 1 2 3; do
     if [ "$attempt" -gt 1 ]; then
-      info "retry $attempt/3 (IPv4-first DNS) in 5s..."
+      info "retry $attempt/3 in 5s (approve only the NEWEST code shown)..."
       sleep 5
-      export NODE_OPTIONS="--dns-result-order=ipv4first ${NODE_OPTIONS:-}"
     fi
+    info "waiting for stable DNS before starting the link window..."
+    wait_for_dns || info "DNS still unstable — trying anyway"
     if vapi login; then LOGIN_OK=1; break; fi
   done
   [ "$LOGIN_OK" -eq 1 ] || die "vapi login did not complete after 3 attempts; re-run the script to retry"
@@ -179,6 +203,7 @@ if vapi whoami --account researcher --json 2>/dev/null | grep -q '"linked": *tru
   info "researcher already linked"
 else
   info "Approve the researcher link in your browser (new code, 20 min):"
+  wait_for_dns || info "DNS still unstable — trying anyway"
   vapi login --account researcher || die "researcher login did not complete; re-run script"
 fi
 
