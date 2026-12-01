@@ -73,6 +73,7 @@ fi
 
 # Headless Linux usually has no OS keyring: the vapi vault then uses an
 # encrypted secrets file and needs VAPI_VAULT_PASSWORD in the environment.
+VAPI_VAULT_PASSWORD="${VAPI_VAULT_PASSWORD:-}"
 if [ "${#VAPI_VAULT_PASSWORD}" -lt 12 ]; then
   say "Vault password"
   info "On a headless VPS the vapi vault is password-encrypted."
