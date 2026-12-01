@@ -35,9 +35,41 @@ say()  { printf '\n\033[1m== %s\033[0m\n' "$*"; }
 info() { printf '   %s\n' "$*"; }
 die()  { printf '\n!! %s\n' "$*" >&2; exit 1; }
 
-command -v node >/dev/null || die "Node.js not found. Install Node 22+ first: https://nodejs.org"
-NODE_MAJOR="$(node -p 'process.versions.node.split(".")[0]')"
-[ "$NODE_MAJOR" -ge 22 ] || die "Node >= 22 required, found $(node -v)"
+install_node22() {
+  # Official Node.js tarball into /usr/local (works on Debian/Ubuntu, root or sudo).
+  local arch ver tar url tmp
+  case "$(uname -m)" in
+    x86_64)        arch=x64 ;;
+    aarch64|arm64) arch=arm64 ;;
+    *) echo "!! unsupported CPU arch: $(uname -m)" >&2; return 1 ;;
+  esac
+  ver="$(curl -fsSL https://nodejs.org/dist/index.json | grep -o '"version":"v22\.[0-9.]*"' | head -1 | cut -d'"' -f4)"
+  [ -n "$ver" ] || { echo "!! could not resolve latest Node 22 version" >&2; return 1; }
+  tar="node-${ver}-linux-${arch}.tar.xz"
+  url="https://nodejs.org/dist/${ver}/${tar}"
+  tmp="$(mktemp -d)"
+  echo "   installing Node ${ver} (${arch}) from nodejs.org ..."
+  curl -fsSL "$url" -o "$tmp/$tar" || { rm -rf "$tmp"; return 1; }
+  if [ "$(id -u)" -eq 0 ]; then
+    tar -xJf "$tmp/$tar" -C /usr/local --strip-components=1 || { rm -rf "$tmp"; return 1; }
+  elif command -v sudo >/dev/null; then
+    sudo tar -xJf "$tmp/$tar" -C /usr/local --strip-components=1 || { rm -rf "$tmp"; return 1; }
+  else
+    echo "!! need root or sudo to install Node into /usr/local" >&2; rm -rf "$tmp"; return 1
+  fi
+  rm -rf "$tmp"
+  hash -r
+}
+
+NODE_MAJOR=0
+command -v node >/dev/null && NODE_MAJOR="$(node -p 'process.versions.node.split(".")[0]' 2>/dev/null || echo 0)"
+if [ "$NODE_MAJOR" -lt 22 ]; then
+  say "Node.js >= 22 required (found: $(command -v node >/dev/null && node -v || echo none)) — installing"
+  install_node22 || die "automatic Node 22 install failed; install Node 22+ manually: https://nodejs.org"
+  NODE_MAJOR="$(node -p 'process.versions.node.split(".")[0]')"
+  [ "$NODE_MAJOR" -ge 22 ] || die "Node still < 22 after install ($(node -v)) — check PATH order: which node = $(command -v node)"
+  info "node now: $(node -v) at $(command -v node)"
+fi
 
 # Headless Linux usually has no OS keyring: the vapi vault then uses an
 # encrypted secrets file and needs VAPI_VAULT_PASSWORD in the environment.
